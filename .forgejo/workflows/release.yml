@@ -1,0 +1,107 @@
+name: Wydanie
+
+# Wydanie wersji uruchamiane tagiem v* . Kolejność jobów gwarantuje,
+# że nic nie zostanie opublikowane, jeśli wcześniejszy krok się nie powiedzie:
+#   verify -> github-mirror
+# Na GitHub trafia pełne drzewo z taga (bez filtrowania .public-paths).
+# Wydaniem jest każdy tag poza wersją przedwstępną (-rc, -alpha, -beta, -dev),
+# np. v16.0.1 i v16.1.1-pl są publikowane, a v16.0.1-rc.1 nie jest.
+#
+# Sekrety repozytorium w Forgejo:
+#   MIRROR_TOKEN - fine-grained PAT z contents: write dla MIRROR_REPO
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MIRROR_REPO: galicea-lab/education
+
+jobs:
+  verify:
+    runs-on: node22
+    container:
+      image: ghcr.io/catthehacker/ubuntu:act-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (data.forgejo.org)
+        with:
+          fetch-depth: 0
+
+      - name: Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0 (data.forgejo.org)
+        with:
+          python-version: '3.12'
+
+      - name: Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0 (data.forgejo.org)
+        with:
+          node-version: '24'
+
+      - name: Tag zgodny z wersją, na develop/main/release/*
+        id: meta
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          project_version="$(python - <<'PY'
+          import pathlib
+          import re
+
+          text = pathlib.Path("education/__init__.py").read_text()
+          match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.M)
+          if not match:
+              raise SystemExit("Nie znaleziono __version__ w education/__init__.py")
+          print(match.group(1))
+          PY
+          )"
+          if [ "$version" != "$project_version" ]; then
+            echo "Tag ${GITHUB_REF_NAME} nie zgadza się z wersją ${project_version} w education/__init__.py." >&2
+            exit 1
+          fi
+          if ! git branch -r --contains "$GITHUB_SHA" | grep -Eq '^\s*origin/(develop|main|release/.+|version-.+)$'; then
+            echo "Tag ${GITHUB_REF_NAME} nie wskazuje na commit z develop, main, release/* ani version-*." >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          case "$version" in
+            *-rc|*-rc.*|*-rc[0-9]*|*-alpha|*-alpha.*|*-beta|*-beta.*|*-dev|*-dev.*|*-pre|*-pre.*)
+              echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Znaczniki AI (wydanie)
+        run: node scripts/check-ai-comments.mjs --release
+
+  github-mirror:
+    needs: verify
+    if: ${{ needs.verify.outputs.prerelease == 'false' }}
+    runs-on: node22
+    container:
+      image: ghcr.io/catthehacker/ubuntu:act-22.04
+    concurrency:
+      group: github-mirror
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (data.forgejo.org)
+        with:
+          fetch-depth: 0
+
+      - name: Eksport drzewa wydania
+        run: |
+          mkdir -p "$RUNNER_TEMP/public"
+          git archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/public"
+
+      - name: Push mirrora
+        env:
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        run: >-
+          bash scripts/push-github-mirror.sh
+          "$RUNNER_TEMP/public" "$MIRROR_REPO" "$GITHUB_REF_NAME" "$GITHUB_SHA"

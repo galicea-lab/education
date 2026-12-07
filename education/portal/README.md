@@ -60,12 +60,14 @@ Wszystkie przez `POST /api/method/education.portal.api.<nazwa>`.
 | metoda | opis |
 | --- | --- |
 | `get_capabilities()` | kto to jest (student/wykładowca/dziekanat/usługa), jakie funkcje włączyć, próg zaliczenia |
+| `get_identity(email?)` | rekord `Student` i `Instructor` osoby (nazwa, nr albumu, wydział) — na tej podstawie front (galwork-edu) oferuje przełączanie roli student/wykładowca; `email` podaje konto usługi, użytkownik może pytać tylko o siebie |
 
 ### Student
 
 | metoda | parametry | wynik |
 | --- | --- | --- |
 | `get_schedule(from_date?, to_date?, program?)` | zakres dat (domyślnie 7 dni) | `{kind, student, from, to, entries[]}` |
+| `get_calendar(from_date?, to_date?, types?)` | zakres dat (domyślnie 30 dni, maks. 400), typy po przecinku | `{kind, student, from, to, timezone, events[]}` — zob. niżej |
 | `get_grades(academic_year?, academic_term?)` | filtr opcjonalny | `{courses[], average, semesters[], passing_percentage}` |
 | `get_semester_card(academic_term?, program?)` | domyślnie ostatni rozliczony semestr | Karta Okresowych Osiągnięć — zob. niżej |
 | `get_attendance(from_date?, to_date?)` | zakres opcjonalny | `{overall, groups[], absences[]}` |
@@ -83,6 +85,7 @@ Wszystkie przez `POST /api/method/education.portal.api.<nazwa>`.
 
 | metoda | parametry | wynik |
 | --- | --- | --- |
+| `get_calendar(instructor, from_date?, to_date?, types?)` | jak u studenta | terminy wspólne + egzaminy prowadzonych grup i te, w których jest egzaminatorem/nadzorującym |
 | `get_lecturer_context(academic_term?)` | — | `{instructor, groups[], courses[]}` |
 | `get_group_roster(group)` | grupa | `{students[]}` |
 | `get_group_attendance(group, date?)` | grupa, data | `{group, date, students[], freeze_date}` |
@@ -91,6 +94,34 @@ Wszystkie przez `POST /api/method/education.portal.api.<nazwa>`.
 | `save_group_results(group, assessment_plan, rows[, submit])` | `rows=[{student,details{}}]` | `{saved[], count}`; ocena z `Grading Scale` |
 
 Konto usługi dokłada `student=` / `instructor=` do każdego wywołania.
+
+## Kalendarz akademicki (`get_calendar`)
+
+`education/portal/academic_calendar.py` — terminy organizacji studiów bez
+zajęć (te zwraca `get_schedule`). Hub (galwork-hub, moduł kalendarza) łączy
+oba wyniki z innymi źródłami.
+
+| `type` | źródło | kto dostaje |
+| --- | --- | --- |
+| `academic_year_start`, `academic_year_end` | `Academic Year` | wszyscy |
+| `term_start`, `term_end` | `Academic Term` | wszyscy |
+| `exam_session` | `Academic Term.exam_session_start_date` … `_end_date` | wszyscy |
+| `exam` | zatwierdzony `Assessment Plan` (data, godziny, sala, egzaminator) | członkowie grupy; wykładowca grupy, egzaminator, nadzorujący |
+| `fee_due` | zatwierdzone `Fees.due_date` (kwota, saldo, stan `paid`/`due`/`overdue`) | student |
+| `leave` | zatwierdzony `Student Leave Application` | student |
+| `holiday` | `Holiday List` bez dni `weekly_off` | wszyscy |
+
+Zdarzenie: `{id, type, title, all_day, start, end, doctype, docname, details}`.
+`id` jest stały (`<doctype>:<name>[:część]`) — nadaje się na `UID` w ICS.
+Zdarzenia całodniowe mają daty `YYYY-MM-DD` z **włącznym** `end`, pozostałe
+`YYYY-MM-DDTHH:MM:SS` w strefie `timezone` serwisu.
+
+Lista dni wolnych: `portal.calendar.holiday_list` w `site_config.json`, a bez
+niej `default_holiday_list` domyślnej firmy (ERPNext):
+
+```json
+"portal": {"calendar": {"holiday_list": "Dni wolne 2026-27"}}
+```
 
 ## Karta Okresowych Osiągnięć (`get_semester_card`)
 

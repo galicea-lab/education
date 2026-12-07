@@ -20,6 +20,7 @@ from frappe import _
 from frappe.utils import add_days, today
 
 from education.portal import attendance as attendance_portal
+from education.portal import academic_calendar
 from education.portal import (
 	auth,
 	card,
@@ -70,6 +71,8 @@ def get_capabilities() -> dict:
 		"reveal_codes_requires_password": auth.reveal_codes_requires_password(),
 		"features": {
 			"schedule": kind in ("student", "instructor", "service", "staff"),
+			# 2026-11-10: academic calendar (get_calendar)
+			"calendar": kind in ("student", "instructor", "service", "staff"),
 			"grades": kind in ("student", "service", "staff"),
 			"semester_card": kind in ("student", "service", "staff"),
 			"attendance": kind in ("student", "service", "staff"),
@@ -78,6 +81,104 @@ def get_capabilities() -> dict:
 			"card": kind in ("student", "service", "staff"),
 			"lecturer": kind in ("instructor", "service", "staff"),
 		},
+	}
+
+
+# ----------------------------------------------------------------------
+# identity
+# ----------------------------------------------------------------------
+# 2026-11-10: identity used by the front end to pick the role the user is
+# actually entitled to (student / lecturer). The hub authenticates the end user
+# with Keycloak and knows only the e-mail, so the reference may be given
+# explicitly by a trusted caller.
+IDENTITY_STUDENT_FIELDS = [
+	"name",
+	"student_name",
+	"first_name",
+	"middle_name",
+	"last_name",
+	"album_number",
+	"student_email_id",
+	"image",
+]
+
+IDENTITY_INSTRUCTOR_FIELDS = [
+	"name",
+	"instructor_name",
+	"department",
+	"employee",
+	"image",
+]
+
+
+def _student_identity(student: str | None) -> dict | None:
+	"""Short student card: who is it and under which album number."""
+
+	if not student:
+		return None
+	row = frappe.db.get_value("Student", student, IDENTITY_STUDENT_FIELDS, as_dict=True)
+	return dict(row) if row else None
+
+
+def _employee_email(employee: str | None) -> str | None:
+	"""Login/e-mail of the employee behind an instructor (best effort)."""
+
+	if not employee:
+		return None
+	fields = ["user_id", "company_email", "personal_email"]
+	row = frappe.db.get_value("Employee", employee, fields, as_dict=True) or {}
+	return row.get("user_id") or row.get("company_email") or row.get("personal_email")
+
+
+def _instructor_identity(instructor: str | None) -> dict | None:
+	"""Short lecturer card: name, faculty and the e-mail used for signing in."""
+
+	if not instructor:
+		return None
+	row = frappe.db.get_value(
+		"Instructor", instructor, IDENTITY_INSTRUCTOR_FIELDS, as_dict=True
+	)
+	if not row:
+		return None
+	identity = dict(row)
+	identity["email"] = _employee_email(row.get("employee"))
+	return identity
+
+
+@frappe.whitelist()
+def get_identity(email: str | None = None) -> dict:
+	"""Who the caller is: student record, lecturer record and their e-mail.
+
+	The front end offers a role switch only between the roles returned here (a
+	student who also teaches sees both "student" and "lecturer"). ``email`` is
+	required when a trusted service account (galwork-hub) calls on behalf of an
+	end user; an end user may only ask about themselves.
+
+	``staff``/``service`` describe the *caller*, not the person named in
+	``email``: the hub takes the dean's office and administrator roles from
+	Keycloak, because it is the one that knows the Keycloak groups.
+	"""
+
+	ref = (email or "").strip()
+	if ref:
+		if not (auth.is_service_user() or auth.is_staff()):
+			own = (frappe.session.user or "").strip().lower()
+			if ref.lower() != own:
+				raise auth.PortalAccessError(
+					_("Not permitted to inspect the identity of another user")
+				)
+	else:
+		ref = frappe.session.user
+
+	student = auth.student_for_user(ref) or auth.resolve_student_ref(ref)
+	instructor = auth.instructor_for_user(ref) or auth.resolve_instructor_ref(ref)
+
+	return {
+		"user": ref,
+		"student": _student_identity(student),
+		"instructor": _instructor_identity(instructor),
+		"staff": auth.is_staff(),
+		"service": auth.is_service_user(),
 	}
 
 
@@ -119,6 +220,40 @@ def get_schedule(
 		"program": program,
 		"entries": entries,
 	}
+
+
+# 2026-11-10: academic calendar - terms, exam sessions, exams, fee due
+# dates, leave and holidays (education/portal/academic_calendar.py). The
+# timetable itself stays in get_schedule.
+@frappe.whitelist()
+def get_calendar(
+	from_date: str | None = None,
+	to_date: str | None = None,
+	student: str | None = None,
+	instructor: str | None = None,
+	types: str | list | None = None,
+) -> dict:
+	"""Calendar events of the student (or of the lecturer when ``instructor`` is
+	given) between ``from_date`` and ``to_date`` (default: the next 30 days, at
+	most 400 days). ``types`` narrows the event types (comma separated)."""
+
+	start = from_date or today()
+	from_date, to_date = academic_calendar.check_range(start, to_date or add_days(start, 30))
+	wanted = academic_calendar.parse_types(types)
+	common = {
+		"from": str(from_date),
+		"to": str(to_date),
+		"timezone": academic_calendar.timezone(),
+	}
+
+	if instructor:
+		who = auth.require_instructor(instructor)
+		events = academic_calendar.for_instructor(who, from_date, to_date, wanted)
+		return {"kind": "instructor", "instructor": who, **common, "events": events}
+
+	who = auth.require_student(student)
+	events = academic_calendar.for_student(who, from_date, to_date, wanted)
+	return {"kind": "student", "student": who, **common, "events": events}
 
 
 @frappe.whitelist()
